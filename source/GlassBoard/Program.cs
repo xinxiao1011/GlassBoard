@@ -9,6 +9,33 @@ namespace GlassBoard;
 
 public static class Program
 {
+	private static Mutex instanceMutex;
+
+	/// <summary>渲染自愈重启前必须释放并销毁单实例互斥体，否则新进程会判定"已有实例"而退出。</summary>
+	public static void ReleaseInstanceMutex()
+	{
+		Mutex mutex = instanceMutex;
+		instanceMutex = null;
+		if (mutex == null)
+		{
+			return;
+		}
+		try
+		{
+			mutex.ReleaseMutex();
+		}
+		catch
+		{
+		}
+		try
+		{
+			mutex.Dispose();
+		}
+		catch
+		{
+		}
+	}
+
 	[STAThread]
 	public static int Main(string[] args)
 	{
@@ -43,7 +70,7 @@ public static class Program
 			}
 		}
 		bool createdNew;
-		using (new Mutex(initiallyOwned: true, "Local\\GlassBoard.Desktop.v1", out createdNew))
+		using (instanceMutex = new Mutex(initiallyOwned: true, "Local\\GlassBoard.Desktop.v1", out createdNew))
 		{
 			if (!createdNew)
 			{
@@ -105,10 +132,36 @@ public static class Program
 							Store.Log(ex6);
 						}
 					}
+					if (RenderRecovery.IsRenderFailure(e.Exception))
+					{
+						// 渲染设备丢失：交给自愈流程，不弹框（否则一次故障会连弹几十个窗口）
+						RenderRecovery.OnUnhandled(e.Exception);
+						e.Handled = true;
+						return;
+					}
 					MessageBox.Show("操作失败，详情已记录在配置文件夹 error.log。\n" + e.Exception.Message, "GlassBoard");
 					e.Handled = true;
 				};
 				controller = new Controller();
+				RenderRecovery.Start();
+				if (args.Any((string a) => a == "--simulate-render-loss"))
+				{
+					RenderRecovery.Simulate();
+				}
+				if (args.Any((string a) => a == "--simulate-render-exception"))
+				{
+					// 走真实异常路径：在 Dispatcher 里抛出 UCEERR_RENDERTHREADFAILURE
+					DispatcherTimer probe = new DispatcherTimer
+					{
+						Interval = TimeSpan.FromSeconds(2.0)
+					};
+					probe.Tick += delegate
+					{
+						probe.Stop();
+						throw new System.Runtime.InteropServices.COMException("UCEERR_RENDERTHREADFAILURE", unchecked((int)0x88980406));
+					};
+					probe.Start();
+				}
 				application.SessionEnding += delegate
 				{
 					controller.SaveSession();
